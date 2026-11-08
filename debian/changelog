@@ -1,6 +1,7 @@
 lutris (0.5.23) jammy; urgency=medium
 
   * Add GOG depot-based downloads, DLC installs, and incremental updates via gogdl integration
+  * Add a repair option for GOG depot installs under "Install updates"
   * Add GOG cloud save synchronization
   * Add GameJolt as a game source
   * Add store page URLs for GOG, Steam, itch.io, Humble Bundle, Flathub, ZOOM Platform, and GameJolt
@@ -31,6 +32,10 @@ lutris (0.5.23) jammy; urgency=medium
   * Fix crash when closing Add Games dialog with Escape
   * Fix optional libretro firmware incorrectly treated as required
   * Fix favorites view not updating when removing a game from favorites
+  * Report real return codes for installer commands and games (1 rather than 256); installer
+    scripts using the old values in 'return_code' still work
+  * Fix 'lutris -e' never exiting after its command finishes, and make it exit with the
+    command's return code
   * Added Swedish (sv) translation
   * Added Galician (gl_ES) translation
   * Added Traditional Chinese (zh_TW) translation

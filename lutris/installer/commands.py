@@ -11,6 +11,7 @@ from pathlib import Path
 
 from lutris import runtime
 from lutris.cache import is_file_in_custom_cache
+from lutris.config import LutrisConfig
 from lutris.exceptions import MissingExecutableError, UnspecifiedVersionError
 from lutris.installer.errors import ScriptingError
 from lutris.installer.installer import LutrisInstaller
@@ -24,6 +25,20 @@ from lutris.util.gogdl import clear_stale_manifest, run_gogdl
 from lutris.util.jobs import schedule_repeating_at_idle
 from lutris.util.log import logger
 from lutris.util.wine.wine import WINE_DEFAULT_ARCH, get_default_wine_version, get_wine_path_for_version
+
+
+def normalize_accepted_return_code(return_code: object) -> str:
+    """Return a script's 'return_code' as an exit code. Before 0.5.23, lutris-wrapper reported raw
+    wait statuses (exit code * 256), so scripts on lutris.net use 'return_code: 256' to accept
+    exit code 1; in 2026 every non-zero value there was such a multiple. Real exit codes are below
+    256, so a non-zero multiple of 256 can only be one of these legacy values."""
+    try:
+        code = int(str(return_code))
+    except ValueError:
+        return str(return_code)
+    if code and code % 256 == 0:
+        code //= 256
+    return str(code)
 
 
 class CommandsMixin:
@@ -132,8 +147,9 @@ class CommandsMixin:
             if working_dir:
                 working_dir = self._substitute(working_dir)
             if not data.get("disable_runtime"):
-                # Possibly need to handle prefer_system_libs here
-                env.update(runtime.get_env())
+                # Like Runner.get_runtime_env(); runtime-first breaks system GTK tools on new distros (#6998)
+                system_config = LutrisConfig(runner_slug=self.installer.runner).system_config
+                env.update(runtime.get_env(prefer_system_libs=system_config.get("prefer_system_libs", True)))
 
             # Loading environment variables set in the script
             env.update(self.script_env)
@@ -213,8 +229,11 @@ class CommandsMixin:
             self.interpreter_ui_delegate.report_status(msg)
             merge_single = "nomerge" not in data
             extractor = data.get("format")
+            extract_nested = bool(data.get("nested"))
             logger.debug("extracting file %s to %s", filename, dest_path)
-            self._killable_process(extract.extract_archive, filename, dest_path, merge_single, extractor)
+            self._killable_process(
+                extract.extract_archive, filename, dest_path, merge_single, extractor, extract_nested
+            )
         logger.debug("Extract done")
 
     def input_menu(self, data):
@@ -460,7 +479,7 @@ class CommandsMixin:
     def _monitor_task(self, command):
         if not command.is_running:
             logger.debug("Return code: %s", command.return_code)
-            if command.return_code not in (str(command.accepted_return_code), "0"):
+            if command.return_code not in (normalize_accepted_return_code(command.accepted_return_code), "0"):
                 raise ScriptingError(_("Command exited with code %s") % command.return_code)
 
             self._iter_commands()
@@ -793,8 +812,12 @@ class CommandsMixin:
 
         # Determine install path
         # gogdl appends the game's installDirectory (from the depot manifest)
-        # to the path on fresh downloads, so we point it at the parent only.
+        # to the path on downloads, so we point it at the parent only; but
+        # update and repair write into the path as given, so they need the
+        # game directory itself.
         install_path = self.target_path
+        if command in ("update", "repair"):
+            install_path = self._find_gogdl_game_path(install_path)
 
         os.makedirs(install_path, exist_ok=True)
 
@@ -813,9 +836,15 @@ class CommandsMixin:
         if command == "download" and not preserve_manifest:
             clear_stale_manifest(game_id, install_path, runner="linux" if platform == "linux" else "wine")
 
-        msg = _("Downloading via GOG depot...")
+        if command == "repair":
+            msg = _("Verifying and repairing via GOG depot...")
+        else:
+            msg = _("Downloading via GOG depot...")
         logger.info(msg)
         self.interpreter_ui_delegate.report_status(msg)
+        # gogdl reports nothing until it starts downloading, and a repair may
+        # spend a long time just verifying files first.
+        self.interpreter_ui_delegate.report_progress(-1)
 
         def progress_callback(progress):
             fraction = progress.percent / 100.0
@@ -828,7 +857,7 @@ class CommandsMixin:
             self.interpreter_ui_delegate.report_progress(fraction, text)
 
         try:
-            run_gogdl(
+            outcome = run_gogdl(
                 command=command,
                 game_id=game_id,
                 path=install_path,
@@ -844,10 +873,20 @@ class CommandsMixin:
 
         self.interpreter_ui_delegate.report_progress(None)
 
+        if command == "repair":
+            if outcome.nothing_to_do:
+                self.install_complete_text = _("All game files are intact; nothing needed repairing.")
+            elif outcome.broken_files is not None:
+                self.install_complete_text = _("Damaged or missing files repaired: %d") % outcome.broken_files
+            else:
+                self.install_complete_text = _("Damaged or missing files were repaired.")
+        elif command == "update" and outcome.nothing_to_do:
+            self.install_complete_text = _("The game is already up to date.")
+
         # Post-install: find where gogdl actually put the files and apply config.
         # For a fresh "download", gogdl appends installDirectory to the path, so we
-        # need to discover the actual game directory. For updates and DLC adds
-        # against an existing install, we wrote into the install dir directly.
+        # need to discover the actual game directory. For update and repair,
+        # install_path is already the game directory.
         if command == "download" and not preserve_manifest:
             game_path = self._find_gogdl_game_path(install_path)
         else:
@@ -1023,7 +1062,7 @@ class CommandsMixin:
         file_path = self._get_file_path(file_id)
 
         # Extract the archive (e.g. tar.gz wrapper)
-        self._killable_process(extract.extract_archive, file_path, dst, True)
+        self._killable_process(extract.extract_archive, file_path, dst, True, extract_nested=True)
 
         # Check if any extracted .exe is an installer
         for entry in os.listdir(dst):

@@ -8,7 +8,7 @@ from gettext import gettext as _
 from typing import TYPE_CHECKING, Any
 
 from lutris import runtime, settings
-from lutris.api import format_runner_version, normalize_version_architecture
+from lutris.api import normalize_version_architecture
 from lutris.config import LutrisConfig, is_option_visible
 from lutris.database.games import get_game_by_field
 from lutris.exceptions import (
@@ -22,6 +22,7 @@ from lutris.exceptions import (
 )
 from lutris.game import Game
 from lutris.gui.dialogs import FileDialog
+from lutris.runners import RunnerInstallationError
 from lutris.runners.commands.wine import (  # noqa: F401 pylint: disable=unused-import
     create_prefix,
     delete_registry_key,
@@ -39,6 +40,7 @@ from lutris.runners.runner import RunDataDict, Runner
 from lutris.util import system
 from lutris.util.display import DISPLAY_MANAGER, get_default_dpi, is_display_x11
 from lutris.util.graphics import drivers, vkquery
+from lutris.util.http import HTTPError
 from lutris.util.linux import LINUX_SYSTEM
 from lutris.util.log import logger
 from lutris.util.process import Process
@@ -78,7 +80,13 @@ def is_umu_managed_version(version: str | None) -> bool:
     """True if this Wine 'version' is actually launched through umu: the 'ge-proton'
     sentinel or any Proton build. umu fetches Proton on demand, so there is no Wine
     runner build for Lutris to download or install for these versions."""
-    return version == GE_PROTON_LATEST or proton.is_proton_version(version)
+    return version == GE_PROTON_LATEST or proton.is_proton_version(version) or proton.is_ge_proton_release(version)
+
+
+def is_missing_ge_proton_release(version: str | None) -> bool:
+    """True if the version pins a GE-Proton release that isn't installed. umu only
+    downloads the latest GE-Proton, so Lutris has to download pinned releases itself."""
+    return proton.is_ge_proton_release(version) and not proton.is_proton_version(version)
 
 
 def _is_proton_config(config: LutrisConfig) -> bool:
@@ -773,10 +781,9 @@ class wine(Runner):
 
         return super().get_runner_version(version)
 
-    def read_version_from_config(self, default: str | None = None) -> str:
-        """Return the Wine version to use. use_default can be set to false to
-        force the installation of a specific wine version. If no version is configured,
-        we return the default supplied, or the global Wine default if none is."""
+    def read_version_from_config(self) -> str:
+        """Return the Wine version to use: the game's, else the runner's, else the
+        global Wine default."""
 
         # We must use the config levels to avoid getting a default if the setting
         # is not set; we'll fall back to get_default_version()
@@ -784,12 +791,8 @@ class wine(Runner):
         for level in [self.config.game_level, self.config.runner_level]:
             if "wine" in level:
                 runner_version = level["wine"].get("version")
-                # Treat 'ge-proton' as if no version is set
-                if runner_version and runner_version != GE_PROTON_LATEST:
+                if runner_version:
                     return runner_version
-
-        if default:
-            return default
 
         return get_default_wine_version()
 
@@ -853,6 +856,15 @@ class wine(Runner):
         wine_path = self.get_path_for_version(default_version)
         if not system.path_exists(wine_path):
             raise MissingExecutableError(_("The Wine executable at '%s' is missing.") % wine_path)
+        # Proton upgrades a Wine prefix in place, and that can't be undone.
+        if proton.is_umu_path(wine_path) and proton.is_wine_only_prefix(self.prefix_path):
+            raise MissingExecutableError(
+                _(
+                    "Wine version '%s' is not installed. Lutris won't switch this game's Wine prefix to Proton "
+                    "automatically; choose another Wine version for this game."
+                )
+                % version
+            )
 
         # Update the version in the config
         if version == self.runner_config.get("version"):
@@ -891,8 +903,10 @@ class wine(Runner):
 
     def is_installed_for(self, interpreter):
         try:
-            version = self.get_installer_runner_version(interpreter.installer, use_api=True)
+            version = self.get_installer_runner_version(interpreter.installer, use_default=True)
         except MisconfigurationError:
+            return False
+        if is_missing_ge_proton_release(version):
             return False
         # Proton versions (including the 'ge-proton' sentinel) are managed by umu and
         # fetched on demand at launch; there is no Wine runner build to download, so the
@@ -905,6 +919,9 @@ class wine(Runner):
             return False
 
     def install(self, install_ui_delegate, version=None, callback=None):
+        if is_missing_ge_proton_release(version):
+            self.install_ge_proton(install_ui_delegate, version, callback=callback)
+            return
         # umu manages Proton on demand; these versions have no downloadable Wine build,
         # so "installing" one is a no-op. Skipping here keeps the installer flow, the
         # "install runner?" dialog, and CLI installs from failing with a spurious
@@ -919,8 +936,38 @@ class wine(Runner):
         # so we just call super().install() with the callback
         super().install(install_ui_delegate, version=version, callback=callback)
 
+    def install_ge_proton(self, install_ui_delegate, version: str, callback=None) -> None:
+        """Download a GE-Proton release from GitHub into compatibilitytools.d. GE-Proton
+        builds are not served by the Lutris API, and the runner's own folder only holds
+        the Wine builds that are."""
+        try:
+            urls = proton.get_ge_proton_release_urls(version)
+        except (HTTPError, ValueError) as ex:
+            raise RunnerInstallationError(_("Failed to retrieve %s information: %s") % (version, ex)) from ex
+        if not urls:
+            raise RunnerInstallationError(_("%s has no build for the %s architecture.") % (version, LINUX_SYSTEM.arch))
+        archive_url, checksum_url = urls
+        archive = os.path.join(settings.CACHE_DIR, os.path.basename(archive_url))
+        logger.info("Downloading %s from %s", version, archive_url)
+        if not install_ui_delegate.download_install_file(archive_url, archive):
+            logger.info("Download canceled by the user.")
+            return
+
+        try:
+            expected_checksum = proton.get_ge_proton_checksum(checksum_url)
+        except HTTPError as ex:
+            raise RunnerInstallationError(_("Failed to retrieve the checksum of %s: %s") % (version, ex)) from ex
+        if not expected_checksum or system.get_file_checksum(archive, "sha512") != expected_checksum:
+            os.remove(archive)
+            raise RunnerInstallationError(_("The %s download is corrupt; its checksum does not match.") % version)
+
+        compat_dir = proton.get_steam_compat_dir()
+        os.makedirs(compat_dir, exist_ok=True)
+        logger.info("Installing %s in %s", version, compat_dir)
+        self.extract(archive=archive, dest=compat_dir, merge_single=False, callback=callback)
+
     def get_installer_runner_version(
-        self, installer, use_runner_config: bool = True, use_api: bool = False
+        self, installer, use_runner_config: bool = True, use_default: bool = False
     ) -> str | None:
         # If a version is specified in the script choose this one
         version = None
@@ -947,12 +994,12 @@ class wine(Runner):
             except UnspecifiedVersionError:
                 pass  # fall back to the API in this case
 
-        if not version and use_api:
-            # Try to obtain the default wine version from the Lutris API.
-            default_version_info = self.get_runner_version()
-            if default_version_info and "version" in default_version_info:
-                logger.debug("Default wine version is %s", default_version_info["version"])
-                version = format_runner_version(default_version_info)
+        if not version and use_default:
+            # Fall back to Lutris' own default (GE-Proton through umu), not the API's
+            # latest Wine build: the API has no notion of a default version, so asking it
+            # would download whichever build was uploaded last, and nothing would use it.
+            version = get_default_wine_version()
+            logger.debug("No Wine version specified, using the default: %s", version)
 
         return version
 
