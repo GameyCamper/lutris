@@ -198,7 +198,12 @@ class OnlineServiceSidebarRow(ServiceSidebarRow):
         displayed_buttons = []
         if self.service.is_launchable():
             displayed_buttons.append(buttons["run"])
-        if self.service.is_authenticated():
+        try:
+            authenticated = self.service.is_authenticated()
+        except Exception as ex:
+            logger.exception("Could not determine whether '%s' is authenticated: %s", self.service.id, ex)
+            authenticated = False
+        if authenticated:
             displayed_buttons += [buttons["refresh"], buttons["disconnect"]]
         else:
             displayed_buttons += [buttons["connect"]]
@@ -771,7 +776,7 @@ class LutrisSidebar(Gtk.ListBox):
                     insert_row(runner_row)
                     self.runner_rows[runner_name] = runner_row
                 except Exception as ex:
-                    logger.exception("Sidebar row for '%s' could not be loaded: %s", service_name, ex)
+                    logger.exception("Sidebar row for '%s' could not be loaded: %s", runner_name, ex)
 
         for platform in self.active_platforms:
             if platform not in self.platform_rows:
