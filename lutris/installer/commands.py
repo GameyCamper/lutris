@@ -20,11 +20,11 @@ from lutris.runners import InvalidRunnerError, import_runner, import_task
 from lutris.runners.wine import wine
 from lutris.util import extract, linux, selective_merge, system
 from lutris.util.fileio import EvilConfigParser, MultiOrderedDict
-from lutris.util.gog import apply_gog_config, find_gog_config_dir
-from lutris.util.gogdl import clear_stale_manifest, run_gogdl
+from lutris.util.gog import apply_gog_config, find_gog_config_dir, find_installed_product_ids
+from lutris.util.gogdl import clear_stale_manifest, get_setup_commands, run_gogdl
 from lutris.util.jobs import schedule_repeating_at_idle
 from lutris.util.log import logger
-from lutris.util.wine.wine import WINE_DEFAULT_ARCH, get_default_wine_version, get_wine_path_for_version
+from lutris.util.wine.wine import detect_arch, get_default_wine_version, get_wine_path_for_version
 
 
 def normalize_accepted_return_code(return_code: object) -> str:
@@ -449,12 +449,13 @@ class CommandsMixin:
         else:
             return_code = "0"
 
+        if runner_name == "flatpak" and "appid" not in data:
+            data = {**data, "appid": self.installer.script.get("game", {}).get("appid", "")}
+
         if runner_name.startswith("wine"):
             data["wine_path"] = self.get_wine_path()
             data["prefix"] = data.get("prefix") or self.installer.script.get("game", {}).get("prefix") or "$GAMEDIR"
-            data["arch"] = data.get("arch") or self.installer.script.get("game", {}).get("arch") or WINE_DEFAULT_ARCH
-            if task_name == "wineexec":
-                data["env"] = self.script_env
+            data["arch"] = data.get("arch") or self.installer.script.get("game", {}).get("arch") or "auto"
 
         for key in data:
             value = data[key]
@@ -469,6 +470,16 @@ class CommandsMixin:
             else:
                 value = self._substitute(data[key])
             data[key] = value
+
+        if runner_name.startswith("wine"):
+            # Every wine task gets the script's environment, with the task's own 'env'
+            # overriding it key by key. script_env is substituted already, so this
+            # comes after the loop above.
+            data["env"] = {**self.script_env, **(data.get("env") or {})}
+
+            # Resolve path aliases before inspecting an existing Wine prefix.
+            if data["arch"] in ("", "auto"):
+                data["arch"] = detect_arch(data["prefix"], data["wine_path"])
 
         task = import_task(runner_name, task_name)
 
@@ -490,6 +501,9 @@ class CommandsMixin:
             if command.return_code not in (normalize_accepted_return_code(command.accepted_return_code), "0"):
                 raise ScriptingError(_("Command exited with code %s") % command.return_code)
 
+            finish = getattr(command, "finish_installation", None)
+            if finish:
+                finish(self)
             self._iter_commands()
             return False
         return True  # keep checking
@@ -916,7 +930,37 @@ class CommandsMixin:
             game_path = install_path
 
         self._apply_gogdl_post_install(game_path, platform)
+
+        # Updates and repairs don't repeat the setup, as it can overwrite the
+        # player's files with the defaults. The runner is checked only now as
+        # DOSBox and ScummVM games have just been switched away from Wine.
+        if command == "download" and platform == "windows" and self.installer.runner == "wine":
+            self._run_gogdl_game_setup(game_id, game_path, dlcs if preserve_manifest else None)
         logger.info("GOG depot download completed for %s", game_id)
+
+    def _run_gogdl_game_setup(self, game_id, install_path, dlcs):
+        """Run GOG's setup for what was just downloaded: the DLCs given by a comma
+        separated string, or everything installed if that's not what 'dlcs' is."""
+        game_path = find_gog_config_dir(install_path)
+        if not game_path:
+            return
+        product_ids = set(dlcs.split(",")) if isinstance(dlcs, str) else find_installed_product_ids(game_path)
+
+        self.interpreter_ui_delegate.report_status(_("Running GOG game setup..."))
+        try:
+            for executable, arguments in get_setup_commands(game_id, game_path, product_ids):
+                self.task(
+                    {
+                        "name": "wineexec",
+                        "executable": executable,
+                        "args": shlex.join(arguments),
+                        "blocking": True,
+                        "proton_verb": "run",
+                    }
+                )
+        except Exception as ex:
+            # Many games run without this, so it's not worth failing the install
+            logger.exception("GOG game setup failed for %s: %s", game_id, ex)
 
     def _find_gogdl_game_path(self, parent_path):
         """Find the actual game directory under parent_path after a gogdl download.

@@ -3,7 +3,7 @@
 # Release, packaging and upload automation lives in packaging/Makefile and is
 # run from the repository root (so debuild/git-buildpackage find ./debian) as:
 #
-#     make -f packaging/Makefile <target>
+# #     make -f packaging/Makefile <target>
 #
 # Run `make help` to list the common developer targets.
 
@@ -12,9 +12,16 @@ PIP:=$(PYTHON) -m pip
 
 .DEFAULT_GOAL := help
 
+# None of these targets builds a file of its own name; without this, a stray
+# file called 'test' or 'check' would make that target silently do nothing.
+.PHONY: help test cover smoke req-python install-hooks dev-ruff dev style format check \
+	ruff_lint syntax-compat annotation-compat po-check mypy mypy-reset-baseline appimage \
+	sc styles checks
+
 help:
 	@echo "Common developer tasks:"
 	@echo "  make dev            Install development dependencies"
+	@echo "  make dev-ruff       Install only the pinned Ruff version"
 	@echo "  make test           Run the unit test suite"
 	@echo "  make smoke          Run the end-to-end release smoke test"
 	@echo "  make cover          Run the test suite with a coverage report"
@@ -52,16 +59,21 @@ smoke:
 # ==================
 
 req-python:
-	pip3 install PyYAML lxml requests Pillow setproctitle python-magic distro dbus-python evdev \
-	 PyGObject pypresence protobuf moddb \
+	pip3 install PyYAML lxml requests Pillow setproctitle distro dbus-python evdev \
+	 PyGObject pypresence moddb \
 	 types-PyYAML types-requests coverage
 
 install-hooks:
 	ln -sf -t .git/hooks/ ../../.hooks/pre-commit
 
-dev: install-hooks
-	pip3 install ruff==0.12.1 mypy==1.16.1 mypy-baseline nose2 types-requests types-PyYAML
-	pip3 install 'pygobject-stubs>=2.18.0' --no-cache-dir --config-settings=config=Gtk3,Gdk3,Soup2
+dev-ruff:
+	pip3 install ruff==0.12.1
+
+# pygobject-stubs needs --force-reinstall: if the stubs are already installed, pip skips the
+# install and the GTK 4 config never applies, leaving the default GTK 3 stubs in place.
+dev: install-hooks dev-ruff
+	pip3 install mypy==1.16.1 mypy-baseline nose2 types-requests types-PyYAML
+	pip3 install --force-reinstall --no-deps 'pygobject-stubs>=2.18.0' --no-cache-dir --config-settings=config=Gtk4,Gdk4,Soup2
 
 # ============
 # Style checks
@@ -93,7 +105,7 @@ po-check:
 	@for f in po/*.po; do msgfmt --check "$$f" -o /dev/null; done
 
 mypy:
-	mypy . --python-version 3.10 --install-types --non-interactive 2>&1 | mypy-baseline filter
+	mypy . --python-version 3.15 --install-types --non-interactive 2>&1 | mypy-baseline filter
 
 mypy-reset-baseline:  # Add new typing errors to mypy. Use sparingly.
 	mypy . --python-version 3.10 --install-types --non-interactive 2>&1 | mypy-baseline sync
