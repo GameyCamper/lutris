@@ -20,8 +20,7 @@ class ExtractDialog(ModalDialog):
         self.dialog_progress_box.connect("cancel", self.extract_cancelled)
         self.dialog_progress_box.connect("error", self.extract_error)
 
-        self.get_content_area().add(self.dialog_progress_box)
-        self.show_all()
+        self.get_content_area().append(self.dialog_progress_box)
 
     def start(self, extract_func):
         """Start the extraction process."""

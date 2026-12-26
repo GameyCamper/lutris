@@ -1,7 +1,7 @@
 import os
 from gettext import gettext as _
 
-from gi.repository import GLib, GObject, Gtk
+from gi.repository import Gio, GLib, GObject, Gtk
 
 from lutris import runners
 from lutris.gui.config.runner import RunnerConfigDialog
@@ -62,6 +62,7 @@ class RunnerBox(Gtk.Box):
         self.append(self.configure_button)
         if not self.runner.is_installed():
             self.runner_label_box.set_sensitive(False)
+
         self.action_button_box = Gtk.Box()
         self.action_button_box.set_halign(Gtk.Align.CENTER)
         self.action_button_box.set_valign(Gtk.Align.CENTER)
@@ -69,24 +70,30 @@ class RunnerBox(Gtk.Box):
         self.append(self.action_button_box)
 
         # Add local install button for runners that can be installed
-        # Must be packed after action_alignment to be to the right of the install button
+        # Must be appended after action_button_box to be to the right of the install button
         if not self.runner.is_installed():
-            self.local_install_button = Gtk.Button.new_from_icon_name("document-open-symbolic")
-            self.local_install_button.set_valign(Gtk.Align.CENTER)
-            self.local_install_button.set_tooltip_text(_("Install runner from local file"))
-            self.local_install_button.connect("clicked", self.on_local_install_clicked)
-            self.pack_start(self.local_install_button, False, False, 0)
-            self.local_install_button.show()
+            self.local_install_button = self._make_local_install_button()
+            self.append(self.local_install_button)
         else:
             self.local_install_button = None
 
     # Fixed width for all action buttons so they don't shift the configure button beside them.
     ACTION_BUTTON_WIDTH = 36
 
+    def _make_local_install_button(self):
+        """Create the button for installing a runner from a local archive."""
+        button = Gtk.Button.new_from_icon_name("document-open-symbolic")
+        button.set_valign(Gtk.Align.CENTER)
+        button.set_margin_start(6)
+        button.set_tooltip_text(_("Install runner from local file"))
+        button.connect("clicked", self.on_local_install_clicked)
+        return button
+
     def _make_action_button(self, icon_name, callback, tooltip):
         """Create a circular icon button wired to a callback."""
         button = Gtk.Button.new_from_icon_name(icon_name)
         button.add_css_class("circular")
+        button.set_tooltip_text(tooltip)
         button.set_size_request(self.ACTION_BUTTON_WIDTH, -1)
         button.connect("clicked", callback)
         return button
@@ -94,17 +101,17 @@ class RunnerBox(Gtk.Box):
     def get_action_button(self):
         """Return an install or remove button"""
         if self.runner.multiple_versions:
-            return self._make_action_button("system-software-install-symbolic",
-                                            self.on_versions_clicked,
-                                            "Manage runner versions")
+            return self._make_action_button(
+                "system-software-install-symbolic", self.on_versions_clicked, "Manage runner versions"
+            )
 
         if self.runner.can_uninstall():
             return self._make_action_button("edit-delete-symbolic", self.on_remove_clicked, "Remove runner")
 
         if self.runner.is_suppressed():
-            return self._make_action_button("system-software-install-symbolic",
-                                            self.on_unsuppress_clicked,
-                                            "Manage runner versions")
+            return self._make_action_button(
+                "system-software-install-symbolic", self.on_unsuppress_clicked, "Manage runner versions"
+            )
         if self.runner.is_installed(suppress_allowed=False):
             flatpak_only = not self.runner.is_installed(suppress_allowed=False, flatpak_allowed=False)
             if flatpak_only and self.runner.can_install():
@@ -112,9 +119,9 @@ class RunnerBox(Gtk.Box):
                 return self._get_flatpak_popover_button()
             # Installed externally (e.g. linux, system wine, Flatpak Steam) — offer to suppress
             return self._make_action_button("edit-delete-symbolic", self.on_suppress_clicked, "Remove runner")
-        return self._make_action_button("system-software-install-symbolic",
-                                        self.on_install_clicked,
-                                        "Install runner from Lutris repository")
+        return self._make_action_button(
+            "system-software-install-symbolic", self.on_install_clicked, "Install runner from Lutris repository"
+        )
 
     def _get_flatpak_popover_button(self):
         """Return a menu button with a popover offering to install the internal
@@ -157,59 +164,63 @@ class RunnerBox(Gtk.Box):
             self.emit("runner-installed")
 
     def on_local_install_clicked(self, widget):
-        """Install a runner from a local .gz file."""
-        dialog = Gtk.FileChooserNative.new(
-            _("Select runner archive"),
-            self.get_toplevel(),
-            Gtk.FileChooserAction.OPEN,
-            _("_Open"),
-            _("_Cancel"),
-        )
-        dialog.set_current_folder(os.path.expanduser("~/Downloads"))
+        """Install a runner from a local archive file."""
+        dialog = Gtk.FileDialog()
+        dialog.set_title(_("Select runner archive"))
+        dialog.set_initial_folder(Gio.File.new_for_path(os.path.expanduser("~/Downloads")))
+
         filter_gz = Gtk.FileFilter()
         filter_gz.set_name(_("Gzip archives (*.gz)"))
         filter_gz.add_pattern("*.gz")
         filter_gz.add_pattern("*.tar.gz")
-        dialog.add_filter(filter_gz)
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(filter_gz)
+        dialog.set_filters(filters)
 
-        response = dialog.run()
-        if response == Gtk.ResponseType.ACCEPT:
-            archive_path = dialog.get_filename()
-            dialog.destroy()
-            logger.debug("Installing %s from local file: %s", self.runner.name, archive_path)
+        def on_finish(_dialog, async_result):
+            try:
+                archive_file = _dialog.open_finish(async_result)
+            except GLib.Error:
+                return
+            archive_path = archive_file.get_path()
+            if archive_path:
+                self._install_local_runner(archive_path)
 
-            # Show extraction dialog
-            extract_dialog = ExtractDialog(
-                archive_path=archive_path,
-                dest_path=self.runner.directory,
-                title=_("Installing {}").format(self.runner.human_name),
-                parent=self.get_toplevel(),
-            )
+        dialog.open(self.get_root(), None, on_finish)
 
-            # Define extraction function that calls the runner's install_from_local method
-            def extract_func(archive_path, dest_path):
-                try:
-                    # Define callback to emit runner-installed signal
-                    def on_install_complete():
-                        if self.runner.is_installed():
-                            # Schedule on main thread
-                            GLib.idle_add(lambda: self.emit("runner-installed"))
+    def _install_local_runner(self, archive_path):
+        """Extract a local archive and install the runner from it."""
+        logger.debug("Installing %s from local file: %s", self.runner.name, archive_path)
 
-                    self.runner.install_from_local(archive_path, callback=on_install_complete)
-                    return True, None
-                except Exception as e:
-                    logger.exception("Failed to install runner from local file: %s", e)
-                    return False, str(e)
+        extract_dialog = ExtractDialog(
+            archive_path=archive_path,
+            dest_path=self.runner.directory,
+            title=_("Installing {}").format(self.runner.human_name),
+            parent=self.get_root(),
+        )
 
-            extract_dialog.start(extract_func)
+        # Define extraction function that calls the runner's install_from_local method
+        def extract_func(archive_path, dest_path):
+            try:
+                # Define callback to emit runner-installed signal
+                def on_install_complete():
+                    if self.runner.is_installed():
+                        # Schedule on main thread
+                        GLib.idle_add(lambda: self.emit("runner-installed"))
 
-            result = extract_dialog.run()
-            extract_dialog.destroy()
+                self.runner.install_from_local(archive_path, callback=on_install_complete)
+                return True, None
+            except Exception as e:
+                logger.exception("Failed to install runner from local file: %s", e)
+                return False, str(e)
 
-            if result != Gtk.ResponseType.OK:
-                logger.warning("Installation was cancelled or failed")
-        else:
-            dialog.destroy()
+        extract_dialog.start(extract_func)
+
+        result = extract_dialog.run()
+        extract_dialog.destroy()
+
+        if result != Gtk.ResponseType.OK:
+            logger.warning("Installation was cancelled or failed")
 
     def on_configure_clicked(self, widget):
         window = self.get_root()
@@ -253,34 +264,23 @@ class RunnerBox(Gtk.Box):
     def on_runner_installed(self, widget):
         """Called after the runnner is installed"""
         self.runner_label_box.set_sensitive(True)
-
-        self.action_alignment.get_children()[0].destroy()
-        self.action_alignment.add(self.get_action_button())
-        if self.local_install_button:
-            self.local_install_button.destroy()
-            self.local_install_button = None
-
         child = self.action_button_box.get_first_child()
         if child:
             child.unparent()
         self.action_button_box.append(self.get_action_button())
+        if self.local_install_button:
+            self.local_install_button.unparent()
+            self.local_install_button = None
 
     def on_runner_removed(self, widget):
         """Called after the runner is removed"""
         self.runner_label_box.set_sensitive(False)
-        self.action_alignment.get_children()[0].destroy()
-        self.action_alignment.add(self.get_action_button())
-        # Add local install button back when runner is removed
-        # Must be packed after action_alignment to maintain correct order
-        if not self.local_install_button:
-            self.local_install_button = Gtk.Button.new_from_icon_name("document-open-symbolic", Gtk.IconSize.BUTTON)
-            self.local_install_button.set_valign(Gtk.Align.CENTER)
-            self.local_install_button.set_tooltip_text(_("Install runner from local file"))
-            self.local_install_button.connect("clicked", self.on_local_install_clicked)
-            self.pack_start(self.local_install_button, False, False, 0)
-            self.local_install_button.show()
-
         child = self.action_button_box.get_first_child()
         if child:
             child.unparent()
         self.action_button_box.append(self.get_action_button())
+        # Add local install button back when runner is removed
+        # Must be appended after action_button_box to maintain correct order
+        if not self.local_install_button:
+            self.local_install_button = self._make_local_install_button()
+            self.append(self.local_install_button)

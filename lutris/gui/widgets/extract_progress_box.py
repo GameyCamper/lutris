@@ -28,30 +28,31 @@ class ExtractProgressBox(Gtk.Box):
             title = _("Extracting %s") % archive_path
 
         self.main_label = Gtk.Label(label=title)
-        self.main_label.set_alignment(0, 0)
-        self.main_label.set_property("wrap", True)
+        self.main_label.set_xalign(0)
+        self.main_label.set_wrap(True)
         self.main_label.set_margin_bottom(10)
-        self.pack_start(self.main_label, True, True, 0)
+        self.main_label.set_hexpand(True)
+        self.append(self.main_label)
 
         progress_box = Gtk.Box()
 
         self.progressbar = Gtk.ProgressBar()
         self.progressbar.set_margin_top(5)
         self.progressbar.set_margin_bottom(5)
-        self.progressbar.set_margin_right(10)
-        progress_box.pack_start(self.progressbar, True, True, 0)
+        self.progressbar.set_margin_end(10)
+        self.progressbar.set_hexpand(True)
+        progress_box.append(self.progressbar)
 
         self.cancel_button = Gtk.Button.new_with_mnemonic(_("_Cancel"))
         self.cancel_button.connect("clicked", self.on_cancel_clicked)
-        progress_box.pack_end(self.cancel_button, False, False, 0)
+        progress_box.append(self.cancel_button)
 
-        self.pack_start(progress_box, False, False, 0)
+        self.append(progress_box)
 
         self.progress_label = Gtk.Label()
-        self.progress_label.set_alignment(0, 0)
-        self.pack_start(self.progress_label, True, True, 0)
-
-        self.show_all()
+        self.progress_label.set_xalign(0)
+        self.progress_label.set_hexpand(True)
+        self.append(self.progress_label)
 
     def start(self, extract_func) -> None:
         """Start extracting the archive."""
