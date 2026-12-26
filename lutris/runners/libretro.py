@@ -365,6 +365,7 @@ class libretro(Runner):
 
     def get_post_install_callback(self):
         """Return callback for libretro-specific post-installation tasks."""
+
         def on_installed():
             get_libretro_cores.cache_clear()
 
