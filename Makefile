@@ -3,7 +3,7 @@
 # Release, packaging and upload automation lives in packaging/Makefile and is
 # run from the repository root (so debuild/git-buildpackage find ./debian) as:
 #
-#     make -f packaging/Makefile <target>
+# #     make -f packaging/Makefile <target>
 #
 # Run `make help` to list the common developer targets.
 
@@ -105,7 +105,7 @@ po-check:
 	@for f in po/*.po; do msgfmt --check "$$f" -o /dev/null; done
 
 mypy:
-	mypy . --python-version 3.10 --install-types --non-interactive 2>&1 | mypy-baseline filter
+	mypy . --python-version 3.15 --install-types --non-interactive 2>&1 | mypy-baseline filter
 
 mypy-reset-baseline:  # Add new typing errors to mypy. Use sparingly.
 	mypy . --python-version 3.10 --install-types --non-interactive 2>&1 | mypy-baseline sync
