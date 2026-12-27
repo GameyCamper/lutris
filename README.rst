@@ -96,6 +96,7 @@ The following command line arguments are available::
 -u, --uninstall-runner           Uninstall a Runner
 -j, --json                       Display the list of games in JSON format
 --reinstall                      Reinstall game
+--fullscreen                     Start Lutris in fullscreen mode
 --display=DISPLAY                X display to use
 --export <game>                  Exports specified game (requires --dest)
 --import <game.7z>               Import games from exportfile (requires --dest)
