@@ -118,6 +118,17 @@ popover button.popover-menu-button {
   margin-bottom: 0px;
 }
 
+/* Gamepad-selected button in the quit confirmation dialog: use the same solid
+   blue as the main screen's selected row (some themes only give
+   .suggested-action a faint tint). */
+button.controller-selected {
+  background-color: rgb(61, 174, 233);
+  background-color: @theme_selected_bg_color;
+  color: rgb(255, 255, 255);
+  color: @theme_selected_fg_color;
+  border-color: @theme_selected_bg_color;
+}
+
 .lutris-game-list row {
   padding-top: 2px;
   padding-bottom: 2px;

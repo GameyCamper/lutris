@@ -38,7 +38,23 @@ from lutris.gui import dialogs
 from lutris.gui.addgameswindow import AddGamesWindow
 from lutris.gui.config.edit_saved_search import SearchFiltersBox
 from lutris.gui.config.preferences_dialog import PreferencesDialog
-from lutris.gui.dialogs import ClientLoginDialog, ErrorDialog, QuestionDialog, get_error_handler, register_error_handler
+from lutris.gui.controller import (
+    ACTION_ACCEPT,
+    ACTION_BACK,
+    ACTION_DOWN,
+    ACTION_LEFT,
+    ACTION_RIGHT,
+    ACTION_UP,
+    ControllerNavigation,
+)
+from lutris.gui.dialogs import (
+    ClientLoginDialog,
+    ErrorDialog,
+    MessageBox,
+    QuestionDialog,
+    get_error_handler,
+    register_error_handler,
+)
 from lutris.gui.dialogs.delegates import DialogInstallUIDelegate, DialogLaunchUIDelegate
 from lutris.gui.dialogs.game_import import ImportGameDialog
 from lutris.gui.download_queue import DownloadQueue
@@ -231,6 +247,10 @@ class LutrisWindow(Gtk.ApplicationWindow, DialogLaunchUIDelegate, DialogInstallU
         selected_category = settings.read_setting("selected_category", default="runner:all")
         self.sidebar.selected_category = selected_category.split(":", maxsplit=1) if selected_category else None
 
+        # Controller / gamepad navigation (main screen)
+        self.controller_navigation = ControllerNavigation(self.on_controller_action)
+        self.connect("destroy", self._on_destroy)
+
         schedule_at_idle(self.sync_library, delay_seconds=1.0)
 
     def on_busy_started(self):
@@ -364,6 +384,387 @@ class LutrisWindow(Gtk.ApplicationWindow, DialogLaunchUIDelegate, DialogInstallU
         # as widget state rather than on a GdkWindow, so this is only a belt-and-braces
         # re-apply; setting it while unrealized already sticks.
         self.update_busy_cursor()
+
+        # Start controller navigation once the window is ready.
+        self._apply_controller_settings()
+
+    def _on_destroy(self, *_args):
+        if hasattr(self, "controller_navigation") and self.controller_navigation:
+            try:
+                self.controller_navigation.stop()
+            except Exception:
+                pass
+
+    def _apply_controller_settings(self) -> None:
+        """Start, stop or reconfigure controller navigation according to preferences."""
+        nav = getattr(self, "controller_navigation", None)
+        if not nav:
+            return
+        nav.left_stick_enabled = settings.read_setting("controller_left_stick", default="dpad") != "off"
+        enabled = settings.read_bool_setting("controller_navigation", default=True)
+        try:
+            if enabled and not nav.is_running:
+                nav.start()
+            elif not enabled and nav.is_running:
+                nav.stop()
+        except Exception as ex:
+            logger.warning("Failed to update controller navigation: %s", ex)
+
+    def _controller_dispatch_allowed(self) -> bool:
+        """Only handle controller input while the main window owns the screen.
+
+        Dialog.run() uses a nested GLib.MainLoop(), so idle_add() callbacks keep
+        firing while a dialog is open; without this guard, controller input would
+        change the main window behind dialogs or stack multiple quit dialogs.
+        The quit confirmation dialog is the one exception, handled explicitly.
+        """
+        if not self.get_visible():
+            return False
+        other_windows = [
+            window for window in Gtk.Window.list_toplevels() if window != self and window.get_visible()
+        ]
+        if not other_windows:
+            return True
+        quit_dialog = getattr(self, "_controller_quit_dialog", None)
+        return quit_dialog is not None and other_windows == [quit_dialog]
+
+    def on_controller_action(self, action: str) -> None:
+        """Handle a semantic controller action (called on GTK main thread)."""
+        quit_dialog = getattr(self, "_controller_quit_dialog", None)
+        if quit_dialog is not None and quit_dialog.get_visible():
+            logger.info("Controller action (quit dialog): %s", action)
+            self._controller_navigate_quit_dialog(quit_dialog, action)
+            return
+
+        if not self._controller_dispatch_allowed():
+            return
+        logger.info("Controller action: %s", action)
+
+        if action == ACTION_BACK:
+            if settings.read_setting("controller_b_action", default="quit") == "quit":
+                self._controller_quit()
+            return
+
+        if action in (ACTION_UP, ACTION_DOWN, ACTION_LEFT, ACTION_RIGHT):
+            self._controller_navigate(action)
+            return
+
+        if action == ACTION_ACCEPT:
+            self._controller_accept()
+
+    @staticmethod
+    def _quit_dialog_buttons(dialog: MessageBox):
+        no_button = dialog.get_action_area().get_first_child()
+        yes_button = no_button.get_next_sibling() if no_button else None
+        return no_button, yes_button
+
+    @classmethod
+    def _highlight_quit_dialog_button(cls, dialog: MessageBox, button) -> None:
+        """Highlight the selected choice with the same blue as the main screen."""
+        for candidate in cls._quit_dialog_buttons(dialog):
+            if candidate is not None:
+                if candidate is button:
+                    candidate.add_css_class("controller-selected")
+                else:
+                    candidate.remove_css_class("controller-selected")
+
+    @classmethod
+    def _select_quit_dialog_button(cls, dialog: MessageBox, button) -> None:
+        cls._highlight_quit_dialog_button(dialog, button)
+        if button is not None:
+            button.grab_focus()
+
+    def _controller_navigate_quit_dialog(self, dialog: MessageBox, action: str) -> None:
+        no_button, yes_button = self._quit_dialog_buttons(dialog)
+
+        if action == ACTION_LEFT:
+            self._select_quit_dialog_button(dialog, no_button)
+            return
+        if action == ACTION_RIGHT:
+            self._select_quit_dialog_button(dialog, yes_button)
+            return
+        if action == ACTION_BACK:
+            target = no_button
+        elif action == ACTION_ACCEPT:
+            focused = dialog.get_focus()
+            target = focused if isinstance(focused, Gtk.Button) else no_button
+        else:
+            return
+
+        if target is not None:
+            target.emit("clicked")
+
+    def _controller_quit(self) -> None:
+        if not settings.read_bool_setting("controller_confirm_quit", default=True):
+            self.application.quit()
+            return
+
+        dialog = MessageBox(
+            "question",
+            _("Quit Lutris?"),
+            secondary_markup=_("Are you sure you want to quit Lutris?"),
+            parent=self,
+        )
+        no_button = dialog.add_button(_("_No"), Gtk.ResponseType.NO)
+        yes_button = dialog.add_button(_("_Yes"), Gtk.ResponseType.YES)
+        dialog.set_default_response(Gtk.ResponseType.NO)
+
+        # Selectable labels in MessageBox are focusable by default; arrow keys
+        # would then move a text cursor instead of switching between No and Yes.
+        def disable_label_focus(widget):
+            if isinstance(widget, Gtk.Label):
+                widget.set_focusable(False)
+            child = widget.get_first_child()
+            while child is not None:
+                disable_label_focus(child)
+                child = child.get_next_sibling()
+
+        disable_label_focus(dialog)
+        for button in (no_button, yes_button):
+            button.connect(
+                "notify::has-focus",
+                lambda _btn, _pspec, b=button: self._highlight_quit_dialog_button(dialog, b) if b.has_focus() else None,
+            )
+        self._select_quit_dialog_button(dialog, no_button)
+
+        self._controller_quit_dialog = dialog
+        try:
+            response = dialog.run()
+        finally:
+            self._controller_quit_dialog = None
+            dialog.destroy()
+
+        if response == Gtk.ResponseType.YES:
+            self.application.quit()
+
+    def _focus_is_in_sidebar(self) -> bool:
+        focus = self.get_focus()
+        widget = focus
+        while widget is not None:
+            if widget == self.sidebar:
+                return True
+            widget = widget.get_parent() if hasattr(widget, "get_parent") else None
+        return False
+
+    def _focus_is_in_game_view(self) -> bool:
+        focus = self.get_focus()
+        view = getattr(self, "current_view", None)
+        if not view:
+            return False
+        widget = focus
+        while widget is not None:
+            if widget == view:
+                return True
+            widget = widget.get_parent() if hasattr(widget, "get_parent") else None
+        return False
+
+    def _get_visible_sidebar_rows(self):
+        rows = []
+        child = self.sidebar.get_first_child()
+        while child is not None:
+            if isinstance(child, SidebarRow) and child.get_visible() and child.get_selectable():
+                rows.append(child)
+            child = child.get_next_sibling()
+        return rows
+
+    def _controller_navigate(self, action: str) -> None:
+        # If search entry has focus, let arrows move to the game view/sidebar naturally.
+        if self.search_entry.has_focus():
+            if action == ACTION_DOWN:
+                self._focus_first_game_or_sidebar()
+            elif action == ACTION_UP:
+                self._focus_sidebar()
+            elif action in (ACTION_LEFT, ACTION_RIGHT):
+                # leave search entry focus
+                if action == ACTION_LEFT:
+                    self._focus_sidebar()
+                else:
+                    self._focus_first_game_or_sidebar()
+            return
+
+        in_sidebar = self._focus_is_in_sidebar()
+        in_game = self._focus_is_in_game_view()
+
+        # Default: if neither, prefer game view when it has items, else sidebar.
+        if not in_sidebar and not in_game:
+            if action in (ACTION_LEFT, ACTION_UP):
+                in_sidebar = True
+            else:
+                in_game = True
+
+        if in_sidebar:
+            if action == ACTION_UP:
+                self._move_sidebar_selection(-1)
+            elif action == ACTION_DOWN:
+                self._move_sidebar_selection(1)
+            elif action == ACTION_RIGHT:
+                self._focus_first_game_or_sidebar()
+            elif action == ACTION_LEFT:
+                # already at leftmost pane; keep sidebar focus
+                self._focus_sidebar()
+            return
+
+        if in_game:
+            if action == ACTION_LEFT and self._game_selection_is_at_left_edge():
+                self._focus_sidebar()
+                return
+            if action in (ACTION_UP, ACTION_DOWN, ACTION_LEFT, ACTION_RIGHT):
+                self._move_game_selection(action)
+            return
+
+        # Fallback
+        if action in (ACTION_LEFT, ACTION_UP):
+            self._move_sidebar_selection(-1)
+        else:
+            self._move_game_selection(action)
+
+    def _focus_sidebar(self) -> None:
+        row = self.sidebar.get_selected_row()
+        if not row:
+            rows = self._get_visible_sidebar_rows()
+            row = rows[0] if rows else None
+            if row:
+                self.sidebar.select_row(row)
+        if row:
+            row.grab_focus()
+        else:
+            self.sidebar.grab_focus()
+
+    def _focus_first_game_or_sidebar(self) -> None:
+        view = getattr(self, "current_view", None)
+        if not view or not getattr(self, "game_store", None) or not hasattr(view, "selection"):
+            self._focus_sidebar()
+            return
+        n = 0
+        try:
+            n = view.selection.get_n_items() if view.selection else 0
+        except Exception:
+            n = 0
+        if n <= 0:
+            # no games; keep focus on sidebar
+            self._focus_sidebar()
+            return
+        selected = view.get_selected()
+        if not selected:
+            view.set_selected([0], scroll_into_view=True)
+        view.grab_focus()
+
+    def _move_sidebar_selection(self, delta: int) -> None:
+        rows = self._get_visible_sidebar_rows()
+        if not rows:
+            return
+        selected = self.sidebar.get_selected_row()
+        try:
+            index = rows.index(selected) if selected in rows else -1
+        except ValueError:
+            index = -1
+        if index < 0:
+            index = 0 if delta >= 0 else len(rows) - 1
+        else:
+            index = max(0, min(len(rows) - 1, index + delta))
+        row = rows[index]
+        self.sidebar.select_row(row)
+        row.grab_focus()
+
+    def _game_selection_index(self):
+        view = getattr(self, "current_view", None)
+        if not view or not hasattr(view, "selection") or not view.selection:
+            return None, 0
+        try:
+            n = view.selection.get_n_items()
+        except Exception:
+            n = 0
+        selected = view.get_selected()
+        if not selected:
+            return None, n
+        return selected[0], n
+
+    def _game_grid_columns(self) -> int:
+        view = self.current_view
+        try:
+            size = self.game_store.service_media.size
+            cell_width = max(1, view._cell_width(size[0]))
+            # approximate spacing/padding
+            width = max(1, view.get_width() if hasattr(view, "get_width") else view.get_allocated_width())
+            cols = max(1, width // (cell_width + 12))
+            return cols
+        except Exception:
+            return 1
+
+    def _game_selection_is_at_left_edge(self) -> bool:
+        index, n = self._game_selection_index()
+        if index is None:
+            return True
+        if self.current_view_type != "grid":
+            return True
+        cols = self._game_grid_columns()
+        return (index % cols) == 0
+
+    def _move_game_selection(self, action: str) -> None:
+        view = self.current_view
+        if not view or not hasattr(view, "selection") or not view.selection:
+            return
+        index, n = self._game_selection_index()
+        if n <= 0:
+            return
+        if index is None:
+            index = 0
+            view.set_selected([index], scroll_into_view=True)
+            view.grab_focus()
+            return
+
+        if self.current_view_type == "grid":
+            cols = self._game_grid_columns()
+            if action == ACTION_RIGHT:
+                new_index = min(n - 1, index + 1)
+            elif action == ACTION_LEFT:
+                new_index = max(0, index - 1)
+            elif action == ACTION_DOWN:
+                new_index = min(n - 1, index + cols)
+            elif action == ACTION_UP:
+                new_index = max(0, index - cols)
+            else:
+                new_index = index
+        else:
+            # List view: left/right behave like up/down for simplicity
+            if action in (ACTION_DOWN, ACTION_RIGHT):
+                new_index = min(n - 1, index + 1)
+            elif action in (ACTION_UP, ACTION_LEFT):
+                new_index = max(0, index - 1)
+            else:
+                new_index = index
+
+        if new_index != index:
+            view.set_selected([new_index], scroll_into_view=True)
+        view.grab_focus()
+
+    def _controller_accept(self) -> None:
+        # Don't hijack accept when search entry has focus (user may be typing/navigating)
+        if self.search_entry.has_focus():
+            # Activate default behavior: move focus to selected game
+            self._focus_first_game_or_sidebar()
+            return
+
+        if self._focus_is_in_sidebar():
+            # Sidebar selection is already applied; move focus to games for convenience.
+            self._focus_first_game_or_sidebar()
+            return
+
+        view = self.current_view
+        if not view:
+            return
+        game_id = view.get_selected_game_id()
+        if not game_id:
+            # Select first game if available
+            try:
+                n = view.selection.get_n_items() if view.selection else 0
+            except Exception:
+                n = 0
+            if n > 0:
+                view.set_selected([0], scroll_into_view=True)
+                game_id = view.get_selected_game_id()
+        if game_id:
+            self.on_game_activated(view, game_id)
 
     def on_sidebar_realize(self, widget, data=None):
         """Grab the initial focus after the sidebar is initialized - so the view is ready."""
@@ -1396,6 +1797,9 @@ class LutrisWindow(Gtk.ApplicationWindow, DialogLaunchUIDelegate, DialogInstallU
         self.on_settings_changed(None, not state, "hide_badges_on_icons")
 
     def on_settings_changed(self, setting_key, new_value, section):
+        if section == "lutris" and setting_key.startswith("controller_"):
+            self._apply_controller_settings()
+            return True
         if section == "lutris" and setting_key == "hide_text_under_icons":
             self.rebuild_view("grid")
         elif section == "services" and setting_key.endswith("_in_games_view"):
