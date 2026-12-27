@@ -65,11 +65,54 @@ class InterfacePreferencesBox(BaseConfigBox):
         },
     ]
 
+    controller_options = [
+        {
+            "option": "controller_navigation",
+            "type": "bool",
+            "label": _("Enable gamepad navigation"),
+            "default": True,
+            "help": _("Use a connected gamepad to navigate the main window."),
+        },
+        {
+            "option": "controller_left_stick",
+            "type": "choice",
+            "label": _("Left stick navigation"),
+            "choices": [
+                (_("Use as D-pad"), "dpad"),
+                (_("Off"), "off"),
+            ],
+            "default": "dpad",
+            "help": _("Treat the left analog stick as D-pad directions."),
+        },
+        {
+            "option": "controller_b_action",
+            "type": "choice",
+            "label": _("B button action"),
+            "choices": [
+                (_("Quit Lutris"), "quit"),
+                (_("Do nothing"), "none"),
+            ],
+            "default": "quit",
+        },
+        {
+            "option": "controller_confirm_quit",
+            "type": "bool",
+            "label": _("Confirm before quitting with B"),
+            "default": True,
+        },
+    ]
+
     def __init__(self, shortcut_controller):
         super().__init__()
         self.shortcut_controller = shortcut_controller
 
         self.append(self.get_section_label(_("Interface options")))
+        self._populate_options(self.settings_options)
+
+        self.append(self.get_section_label(_("Gamepad navigation")))
+        self._populate_options(self.controller_options)
+
+    def _populate_options(self, options):
         frame = Gtk.Frame()
         listbox = Gtk.ListBox()
         frame.set_child(listbox)
@@ -79,7 +122,7 @@ class InterfacePreferencesBox(BaseConfigBox):
         gen.changed.register(self.on_setting_changed)
         self.widget_generator = gen
 
-        for option in self.settings_options:
+        for option in options:
             gen.generate_container(option)
 
             if gen.option_container:
